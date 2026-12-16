@@ -1,3 +1,8 @@
+# Divisor-sum (sigma) solver for 64-bit integers.
+# Primality is decided by deterministic Miller-Rabin using a fixed base set
+# valid below 2^64; composites are split by Brent's variant of Pollard's rho.
+# Factorization yields prime exponent counts, and sigma(n) is computed as the
+# product over primes p^e || n of (p^(e+1) - 1) / (p - 1).
 import os
 from math import gcd
 from random import Random
