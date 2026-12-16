@@ -1,46 +1,53 @@
 #!/usr/bin/env python3
-"""Batch evaluator of the divisor-sum function sigma(n).
+"""Sum-of-divisors (sigma) batch solver.
 
-Every ``*.in`` file in the input directory (env ``MAKEFUN_INPUT_DIR``,
-default ``/input``) holds a leading count followed by that many integers
-(1 <= n < 2^62).  For each value the exact sum of its positive divisors is
-written, one per line, to the matching ``*.out`` file inside the output
-directory (env ``MAKEFUN_OUTPUT_DIR``, default ``/output``).
+Input  : every ``*.in`` file inside ``$MAKEFUN_INPUT_DIR`` (default
+         ``/input``).  A file begins with a count ``k`` followed by ``k``
+         integers ``n`` with ``1 <= n < 2**62``.
+Output : for each input file ``X.in`` a file ``X.out`` is created inside
+         ``$MAKEFUN_OUTPUT_DIR`` (default ``/output``) holding the exact
+         sum of the positive divisors of each ``n``, one result per line.
 
-Integers are split into prime powers via a deterministic Miller-Rabin
-primality test (a fixed base set that is exact for all n < 2^64) combined
-with Brent's accelerated Pollard rho splitter.  sigma(n) is then the
-multiplicative product of (p^(e+1) - 1) / (p - 1) over primes p^e || n.
-Duplicate values inside one batch are evaluated once through a memo table.
+Method : each ``n`` is split into prime powers with deterministic
+         Miller-Rabin (valid for all ``n < 2**64``) plus Brent's
+         Pollard-rho splitter, then ``sigma(n)`` is the product of the
+         geometric sums ``(p**(e+1) - 1) // (p - 1)``.  Repeated values in
+         a single batch share one memoised result.
 """
 
 import os
 from math import gcd
 from random import Random
 
-TRIAL_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
-MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+# Trial-division primes, screened before any heavy work.
+_SMALL = (
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37,
+    41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+)
+
+# Miller-Rabin witnesses: deterministic for every n < 2**64.
+_WITNESSES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
 def is_prime(n):
-    """Deterministic Miller-Rabin, exact for every n < 2^64."""
+    """True iff n is prime; deterministic for n < 2**64."""
     if n < 2:
         return False
-    for p in TRIAL_PRIMES:
+    for p in _SMALL:
         if n % p == 0:
             return n == p
-    odd = n - 1
-    twos = 0
-    while odd % 2 == 0:
-        odd //= 2
-        twos += 1
-    for base in MR_BASES_64:
-        if base % n == 0:
+    d = n - 1
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for a in _WITNESSES:
+        if a % n == 0:
             continue
-        x = pow(base, odd, n)
+        x = pow(a, d, n)
         if x == 1 or x == n - 1:
             continue
-        for _ in range(twos - 1):
+        for _ in range(s - 1):
             x = x * x % n
             if x == n - 1:
                 break
@@ -49,29 +56,26 @@ def is_prime(n):
     return True
 
 
-_rng = Random(987654321)
+_prng = Random(0xC0FFEE)
 
 
-def pollard_brent(n):
-    """Return a non-trivial divisor of n using Brent's variant of rho."""
+def brent_rho(n):
+    """Return a non-trivial factor of composite n (Brent's rho cycle)."""
     if n % 2 == 0:
         return 2
     if n % 3 == 0:
         return 3
     while True:
-        y = _rng.randrange(0, n)
-        c = _rng.randrange(1, n)
+        y = _prng.randrange(n)
+        c = _prng.randrange(1, n)
         m = 128
-        g = 1
-        r = 1
-        x = y
-        ys = y
+        g = r = q = 1
+        x = ys = 0
         while g == 1:
             x = y
             for _ in range(r):
                 y = (y * y + c) % n
             k = 0
-            q = 1
             while k < r and g == 1:
                 ys = y
                 for _ in range(min(m, r - k)):
@@ -79,70 +83,69 @@ def pollard_brent(n):
                     q = q * abs(x - y) % n
                 g = gcd(q, n)
                 k += m
-            r += r
+            r *= 2
         if g == n:
-            g = 1
-            while g == 1:
+            while True:
                 ys = (ys * ys + c) % n
                 g = gcd(abs(x - ys), n)
+                if g > 1:
+                    break
             if g == n:
                 continue
         return g
 
 
 def factorise(n):
-    """Return {prime: exponent} for n >= 1 (iterative rho splitting)."""
-    factors = {}
-    stack = [n]
-    while stack:
-        m = stack.pop()
+    """Yield (prime, exponent) pairs of n's factorisation."""
+    counts = {}
+    todo = [n]
+    while todo:
+        m = todo.pop()
         if m == 1:
             continue
         if is_prime(m):
-            factors[m] = factors.get(m, 0) + 1
-            continue
-        d = pollard_brent(m)
-        stack.append(d)
-        stack.append(m // d)
-    return factors
+            counts[m] = counts.get(m, 0) + 1
+        else:
+            d = brent_rho(m)
+            todo.append(d)
+            todo.append(m // d)
+    return counts
 
 
 def sigma(n):
-    """Exact sum of all positive divisors of n."""
-    if n == 1:
-        return 1
-    total = 1
+    """Sum of all positive divisors of n."""
+    result = 1
     for p, e in factorise(n).items():
-        total *= (p ** (e + 1) - 1) // (p - 1)
-    return total
+        result *= (p ** (e + 1) - 1) // (p - 1)
+    return result
 
 
-def solve_text(text):
-    """Evaluate one batch: '<k> <x1> ... <xk>' -> 's(x1)\\n...s(xk)\\n'."""
-    nums = [int(tok) for tok in text.split()]
-    if not nums:
+def run_batch(text):
+    """Turn '<k> <n1> ... <nk>' into one sigma value per line."""
+    tokens = text.split()
+    if not tokens:
         return ""
-    batch = nums[1:nums[0] + 1]
+    values = [int(t) for t in tokens[1:int(tokens[0]) + 1]]
     memo = {}
-    rendered = []
-    for v in batch:
-        if v not in memo:
-            memo[v] = str(sigma(v))
-        rendered.append(memo[v])
-    return "\n".join(rendered) + "\n"
+    lines = []
+    for v in values:
+        s = memo.get(v)
+        if s is None:
+            s = memo[v] = str(sigma(v))
+        lines.append(s)
+    return "\n".join(lines) + "\n"
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if not name.endswith(".in"):
-            continue
-        with open(os.path.join(in_dir, name)) as src:
-            data = src.read()
-        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as dst:
-            dst.write(solve_text(data))
+    src_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    dst_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(dst_dir, exist_ok=True)
+    for entry in sorted(os.listdir(src_dir)):
+        if entry.endswith(".in"):
+            with open(os.path.join(src_dir, entry)) as fh:
+                payload = fh.read()
+            with open(os.path.join(dst_dir, entry[:-3] + ".out"), "w") as fh:
+                fh.write(run_batch(payload))
 
 
 if __name__ == "__main__":
