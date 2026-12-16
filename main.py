@@ -1,32 +1,46 @@
-# Divisor-sum (sigma) solver for 64-bit integers.
-# Primality is decided by deterministic Miller-Rabin using a fixed base set
-# valid below 2^64; composites are split by Brent's variant of Pollard's rho.
-# Factorization yields prime exponent counts, and sigma(n) is computed as the
-# product over primes p^e || n of (p^(e+1) - 1) / (p - 1).
-# Repeated numbers in a batch are computed once and reused from a cache.
+#!/usr/bin/env python3
+"""Batch evaluator of the divisor-sum function sigma(n).
+
+Every ``*.in`` file in the input directory (env ``MAKEFUN_INPUT_DIR``,
+default ``/input``) holds a leading count followed by that many integers
+(1 <= n < 2^62).  For each value the exact sum of its positive divisors is
+written, one per line, to the matching ``*.out`` file inside the output
+directory (env ``MAKEFUN_OUTPUT_DIR``, default ``/output``).
+
+Integers are split into prime powers via a deterministic Miller-Rabin
+primality test (a fixed base set that is exact for all n < 2^64) combined
+with Brent's accelerated Pollard rho splitter.  sigma(n) is then the
+multiplicative product of (p^(e+1) - 1) / (p - 1) over primes p^e || n.
+Duplicate values inside one batch are evaluated once through a memo table.
+"""
+
 import os
 from math import gcd
 from random import Random
 
-# Deterministic Miller-Rabin for 64-bit integers.
-def is_probable_prime(n):
+TRIAL_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+
+
+def is_prime(n):
+    """Deterministic Miller-Rabin, exact for every n < 2^64."""
     if n < 2:
         return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+    for p in TRIAL_PRIMES:
         if n % p == 0:
             return n == p
-    d = n - 1
-    r = 0
-    while d % 2 == 0:
-        d //= 2
-        r += 1
-    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
-        if a % n == 0:
+    odd = n - 1
+    twos = 0
+    while odd % 2 == 0:
+        odd //= 2
+        twos += 1
+    for base in MR_BASES_64:
+        if base % n == 0:
             continue
-        x = pow(a, d, n)
+        x = pow(base, odd, n)
         if x == 1 or x == n - 1:
             continue
-        for _ in range(r - 1):
+        for _ in range(twos - 1):
             x = x * x % n
             if x == n - 1:
                 break
@@ -34,9 +48,12 @@ def is_probable_prime(n):
             return False
     return True
 
+
 _rng = Random(987654321)
 
-def pollard(n):
+
+def pollard_brent(n):
+    """Return a non-trivial divisor of n using Brent's variant of rho."""
     if n % 2 == 0:
         return 2
     if n % 3 == 0:
@@ -62,7 +79,7 @@ def pollard(n):
                     q = q * abs(x - y) % n
                 g = gcd(q, n)
                 k += m
-            r *= 2
+            r += r
         if g == n:
             g = 1
             while g == 1:
@@ -72,39 +89,48 @@ def pollard(n):
                 continue
         return g
 
-def factor_counts(n, counts):
-    if n == 1:
-        return
-    if is_probable_prime(n):
-        counts[n] = counts.get(n, 0) + 1
-        return
-    d = pollard(n)
-    factor_counts(d, counts)
-    factor_counts(n // d, counts)
 
-def sigma(x):
-    if x == 1:
+def factorise(n):
+    """Return {prime: exponent} for n >= 1 (iterative rho splitting)."""
+    factors = {}
+    stack = [n]
+    while stack:
+        m = stack.pop()
+        if m == 1:
+            continue
+        if is_prime(m):
+            factors[m] = factors.get(m, 0) + 1
+            continue
+        d = pollard_brent(m)
+        stack.append(d)
+        stack.append(m // d)
+    return factors
+
+
+def sigma(n):
+    """Exact sum of all positive divisors of n."""
+    if n == 1:
         return 1
-    counts = {}
-    factor_counts(x, counts)
     total = 1
-    for p, e in counts.items():
+    for p, e in factorise(n).items():
         total *= (p ** (e + 1) - 1) // (p - 1)
     return total
 
+
 def solve_text(text):
-    nums = [int(t) for t in text.split()]
+    """Evaluate one batch: '<k> <x1> ... <xk>' -> 's(x1)\\n...s(xk)\\n'."""
+    nums = [int(tok) for tok in text.split()]
     if not nums:
         return ""
-    n = nums[0]
-    xs = nums[1:1 + n]
-    cache = {}
-    out = []
-    for x in xs:
-        if x not in cache:
-            cache[x] = str(sigma(x))
-        out.append(cache[x])
-    return "\n".join(out) + "\n"
+    batch = nums[1:nums[0] + 1]
+    memo = {}
+    rendered = []
+    for v in batch:
+        if v not in memo:
+            memo[v] = str(sigma(v))
+        rendered.append(memo[v])
+    return "\n".join(rendered) + "\n"
+
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
@@ -113,10 +139,11 @@ def main():
     for name in sorted(os.listdir(in_dir)):
         if not name.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name)) as f:
-            text = f.read()
-        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as f:
-            f.write(solve_text(text))
+        with open(os.path.join(in_dir, name)) as src:
+            data = src.read()
+        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as dst:
+            dst.write(solve_text(data))
+
 
 if __name__ == "__main__":
     main()
